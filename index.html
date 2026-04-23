@@ -616,17 +616,43 @@ let state = load();
 let syncCfg = loadSync();
 let syncing = false;
 
+function normalize(s){
+  s = s || {};
+  s.days = s.days && typeof s.days==="object" ? s.days : {};
+  s.targets = {...defaults.targets, ...(s.targets||{})};
+  s.lastBmr = s.lastBmr || defaults.lastBmr;
+  s.library = s.library && typeof s.library==="object" ? s.library : {};
+  s.library.meals = s.library.meals && typeof s.library.meals==="object" ? s.library.meals : {};
+  s.library.activities = s.library.activities && typeof s.library.activities==="object" ? s.library.activities : {};
+  return s;
+}
 function load(){
-  try{ const s = {...defaults, ...JSON.parse(localStorage.getItem(LS)||"{}")};
-    s.library = s.library||{meals:{},activities:{}};
-    s.library.meals = s.library.meals||{};
-    s.library.activities = s.library.activities||{};
-    return s;
-  }catch(e){ return structuredClone(defaults); }
+  try{ return normalize({...defaults, ...JSON.parse(localStorage.getItem(LS)||"{}")}); }
+  catch(e){ return structuredClone(defaults); }
 }
 function loadSync(){ try{ return JSON.parse(localStorage.getItem(SYNC_LS)||"null"); }catch(e){ return null; } }
-function saveLocal(){ localStorage.setItem(LS, JSON.stringify(state)); }
-function save(){ saveLocal(); render(); scheduleCloudSync(); }
+function saveLocal(){
+  try{ localStorage.setItem(LS, JSON.stringify(state)); return true; }
+  catch(e){
+    console.error("localStorage save failed:", e);
+    showToast("Storage full. Photos take space — try without a photo, or clear older entries.", true);
+    return false;
+  }
+}
+function save(){ if(saveLocal()){ render(); scheduleCloudSync(); } }
+
+function showToast(msg, isErr){
+  let t = document.getElementById("toast");
+  if(!t){ t = document.createElement("div"); t.id="toast";
+    t.style.cssText = "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#0d1220;color:#fff;padding:12px 20px;border-radius:999px;font-size:13px;font-weight:500;z-index:200;box-shadow:0 10px 30px -6px rgba(0,0,0,.3);max-width:90vw;text-align:center;transition:all .3s";
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.style.background = isErr ? "#e05a3b" : "#0d1220";
+  t.style.opacity = "1"; t.style.transform = "translateX(-50%) translateY(0)";
+  clearTimeout(showToast.t);
+  showToast.t = setTimeout(()=>{ t.style.opacity="0"; t.style.transform="translateX(-50%) translateY(10px)"; }, 3500);
+}
 
 /* ======================================================
    CLOUD SYNC (Supabase REST)
@@ -654,7 +680,7 @@ async function pushToCloud(){
     if(!res.ok) throw new Error(`Sync ${res.status}: ${await res.text()}`);
     syncCfg.lastSync = Date.now();
     localStorage.setItem(SYNC_LS, JSON.stringify(syncCfg));
-  }catch(e){ console.error("Sync failed:",e); }
+  }catch(e){ console.error("Sync failed:",e); showToast("Cloud sync failed — data saved locally. "+e.message, true); }
   syncing = false; setSyncUI();
 }
 async function pullFromCloud(){
@@ -1052,19 +1078,41 @@ const today = ymd();
 ["mDate","aDate"].forEach(id=>document.getElementById(id).value=today);
 document.getElementById("aBmr").value = state.lastBmr||1900;
 
-// Photo
+// Photo — compressed to keep localStorage happy
 let pendingPhoto=null;
+function compressImage(file, maxDim=720, quality=0.75){
+  return new Promise((resolve,reject)=>{
+    const r = new FileReader();
+    r.onload = ()=>{
+      const img = new Image();
+      img.onload = ()=>{
+        let {width,height} = img;
+        if(width>maxDim||height>maxDim){
+          if(width>height){ height=Math.round(height*maxDim/width); width=maxDim; }
+          else { width=Math.round(width*maxDim/height); height=maxDim; }
+        }
+        const c = document.createElement("canvas"); c.width=width; c.height=height;
+        c.getContext("2d").drawImage(img,0,0,width,height);
+        resolve(c.toDataURL("image/jpeg",quality));
+      };
+      img.onerror = reject;
+      img.src = r.result;
+    };
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
 function bindPhoto(){
-  document.getElementById("mPhoto").addEventListener("change", e=>{
+  document.getElementById("mPhoto").addEventListener("change", async e=>{
     const f=e.target.files[0]; if(!f) return;
-    const r=new FileReader(); r.onload=()=>{
-      pendingPhoto=r.result;
+    try{
+      const compressed = await compressImage(f);
+      pendingPhoto = compressed;
       const drop = document.getElementById("drop");
       drop.classList.add("has-img");
-      drop.innerHTML = `<img src="${r.result}"><input type="file" id="mPhoto" accept="image/*">`;
+      drop.innerHTML = `<img src="${compressed}"><input type="file" id="mPhoto" accept="image/*">`;
       bindPhoto();
-    };
-    r.readAsDataURL(f);
+    }catch(err){ showToast("Couldn't load image: "+err.message, true); }
   });
 }
 bindPhoto();
@@ -1078,35 +1126,43 @@ function resetMeal(){
 }
 
 document.getElementById("saveMeal").onclick=()=>{
-  const k = document.getElementById("mDate").value || today;
-  const name = document.getElementById("mName").value.trim() || "meal";
-  const type = document.getElementById("mType").value;
-  const kcal = +document.getElementById("mKcal").value || 0;
-  const p = +document.getElementById("mP").value || 0;
-  const c = +document.getElementById("mC").value || 0;
-  const f = +document.getElementById("mF").value || 0;
-  if(!kcal && !p && !c && !f){ alert("Enter at least calories or macros."); return; }
-  const meal = {name,type,kcal,p,c,f,photo:pendingPhoto,ts:Date.now()};
-  dayObj(k).meals.push(meal);
-  bumpMeal(meal);
-  resetMeal(); save();
+  try{
+    state = normalize(state);
+    const k = document.getElementById("mDate").value || today;
+    const name = document.getElementById("mName").value.trim() || "meal";
+    const type = document.getElementById("mType").value;
+    const kcal = +document.getElementById("mKcal").value || 0;
+    const p = +document.getElementById("mP").value || 0;
+    const c = +document.getElementById("mC").value || 0;
+    const f = +document.getElementById("mF").value || 0;
+    if(!kcal && !p && !c && !f){ showToast("Enter at least calories or macros.", true); return; }
+    const meal = {name,type,kcal,p,c,f,photo:pendingPhoto,ts:Date.now()};
+    dayObj(k).meals.push(meal);
+    bumpMeal(meal);
+    resetMeal(); save();
+    showToast(`Added "${name}" · ${Math.round(kcal)} kcal`);
+  }catch(e){ console.error("saveMeal error:", e); showToast("Couldn't save meal: "+e.message, true); }
 };
 
 document.getElementById("saveActivity").onclick=()=>{
-  const k = document.getElementById("aDate").value || today;
-  const name = document.getElementById("aName").value.trim() || "activity";
-  const dur = +document.getElementById("aDur").value || 0;
-  const kcal = +document.getElementById("aKcal").value || 0;
-  const steps = +document.getElementById("aSteps").value || 0;
-  const bmr = +document.getElementById("aBmr").value || 0;
-  if(!kcal && !dur && !steps){ alert("Enter duration, calories, or steps."); return; }
-  const act = {name,dur,kcal,steps,ts:Date.now()};
-  const day = dayObj(k);
-  day.activities.push(act);
-  if(bmr){ day.bmr = bmr; state.lastBmr = bmr; }
-  bumpActivity(act);
-  ["aName","aDur","aKcal","aSteps"].forEach(id=>document.getElementById(id).value="");
-  save();
+  try{
+    state = normalize(state);
+    const k = document.getElementById("aDate").value || today;
+    const name = document.getElementById("aName").value.trim() || "activity";
+    const dur = +document.getElementById("aDur").value || 0;
+    const kcal = +document.getElementById("aKcal").value || 0;
+    const steps = +document.getElementById("aSteps").value || 0;
+    const bmr = +document.getElementById("aBmr").value || 0;
+    if(!kcal && !dur && !steps){ showToast("Enter duration, calories, or steps.", true); return; }
+    const act = {name,dur,kcal,steps,ts:Date.now()};
+    const day = dayObj(k);
+    day.activities.push(act);
+    if(bmr){ day.bmr = bmr; state.lastBmr = bmr; }
+    bumpActivity(act);
+    ["aName","aDur","aKcal","aSteps"].forEach(id=>document.getElementById(id).value="");
+    save();
+    showToast(`Added "${name}"${kcal?` · ${Math.round(kcal)} kcal`:""}`);
+  }catch(e){ console.error("saveActivity error:", e); showToast("Couldn't save activity: "+e.message, true); }
 };
 
 // Library autocomplete dropdowns
@@ -1224,8 +1280,7 @@ document.getElementById("saveSync").onclick=async()=>{
   const remote = await pullFromCloud();
   if(remote && remote.data && Object.keys(remote.data.days||{}).length){
     if(confirm("Existing data found in the cloud for this key. Replace local data with cloud data?\n(Cancel = merge, keep local wins)")){
-      state = {...defaults, ...remote.data};
-      state.library = state.library||{meals:{},activities:{}};
+      state = normalize({...defaults, ...remote.data});
       saveLocal();
     }
   }
@@ -1254,11 +1309,7 @@ document.addEventListener("keydown",e=>{
   if(syncCfg){
     const remote = await pullFromCloud();
     if(remote && remote.data){
-      // prefer remote if it's newer than localStorage last-modified (we don't track that locally, so just take remote on boot)
-      state = {...defaults, ...remote.data};
-      state.library = state.library||{meals:{},activities:{}};
-      state.library.meals = state.library.meals||{};
-      state.library.activities = state.library.activities||{};
+      state = normalize({...defaults, ...remote.data});
       saveLocal();
     }
   }
