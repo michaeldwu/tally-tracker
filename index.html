@@ -755,7 +755,7 @@ function libraryList(kind, q){
 /* ======================================================
    DAYS / SUMS
    ====================================================== */
-function ymd(d){ d=d||new Date(); return d.toISOString().slice(0,10); }
+function ymd(d){ d=d||new Date(); const y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,"0"), dd=String(d.getDate()).padStart(2,"0"); return `${y}-${m}-${dd}`; }
 function dayObj(k){ if(!state.days[k]) state.days[k]={weight:null,meals:[],activities:[],bmr:null}; return state.days[k]; }
 function sumMeals(m){ return (m||[]).reduce((a,x)=>({kcal:a.kcal+(+x.kcal||0),p:a.p+(+x.p||0),c:a.c+(+x.c||0),f:a.f+(+x.f||0)}),{kcal:0,p:0,c:0,f:0}); }
 function sumActs(a){ return (a||[]).reduce((s,x)=>s+(+x.kcal||0),0); }
